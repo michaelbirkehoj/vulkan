@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quad UV probe</title>
+<style>
+  :root { --ink:#12100e; --paper:#f7f4ef; --pass:#1c6b45; --fail:#a3231b; }
+  * { box-sizing:border-box; }
+  body {
+    margin:0; padding:20px 16px 40px;
+    background:var(--paper); color:var(--ink);
+    font:14px/1.5 ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  }
+  h1 { font-size:15px; letter-spacing:.14em; text-transform:uppercase; margin:0 0 18px; font-weight:600; }
+  #verdict {
+    font-size:34px; font-weight:700; letter-spacing:-.01em;
+    padding:14px 0 10px; border-top:2px solid var(--ink); border-bottom:2px solid var(--ink);
+    margin:0 0 20px;
+  }
+  #verdict.pass { color:var(--pass); }
+  #verdict.fail { color:var(--fail); }
+  canvas { width:128px; height:128px; image-rendering:pixelated; border:1px solid var(--ink); background:#000; }
+  .row { display:flex; gap:18px; align-items:flex-start; flex-wrap:wrap; margin-bottom:20px; }
+  dl { margin:0; display:grid; grid-template-columns:max-content 1fr; gap:2px 14px; font-size:12px; }
+  dt { opacity:.55; }
+  dd { margin:0; word-break:break-all; }
+  pre {
+    background:#fff; border:1px solid #dcd6cb; padding:10px;
+    font-size:11px; overflow:auto; max-height:170px; margin:16px 0 0;
+  }
+  button {
+    font:inherit; font-size:12px; padding:9px 16px; margin-top:14px;
+    background:var(--ink); color:var(--paper); border:0; cursor:pointer;
+  }
+</style>
+</head>
+<body>
+<h1>Quad UV probe</h1>
+<div id="verdict">running&hellip;</div>
+<div class="row">
+  <canvas id="cv" width="64" height="64"></canvas>
+  <dl id="info"></dl>
+</div>
+<button id="copy">Copy report</button>
+<pre id="log"></pre>
+
+<script>
+/**
+ * Standalone probe for the sprite-quad UV corruption.
+ *
+ * Draws one textured quad using the exact jst simple-quad geometry: a 4-vertex
+ * interleaved (x, y, u, v) Float32 static buffer, 64 bytes, STATIC_DRAW, with
+ * indices [0,2,1,0,3,2]. The texture is 2x2 with four distinct colors, one per
+ * corner. If UVs interpolate correctly, each screen corner shows its own color.
+ * Any UV collapse or tail-of-buffer misread makes two corners agree, which
+ * readPixels detects without needing human eyes.
+ *
+ * No dependencies. ES5 only.
+ */
+(function() {
+    'use strict';
+
+    var W = 64;
+    var lines = [];
+
+    /** @param {string} s */
+    function log(s) {
+        lines.push(s);
+        document.getElementById('log').textContent = lines.join('\n');
+    }
+
+    /** @param {!Object<string,string>} map */
+    function renderInfo(map) {
+        var html = '', k;
+
+        for (k in map) {
+            if (Object.prototype.hasOwnProperty.call(map, k)) {
+                html += '<dt>' + k + '</dt><dd>' +
+                    String(map[k]).replace(/</g, '&lt;') + '</dd>';
+            }
+        }
+        document.getElementById('info').innerHTML = html;
+    }
+
+    /**
+     * @param {string} text
+     * @param {boolean} good
+     */
+    function verdict(text, good) {
+        var el = document.getElementById('verdict');
+
+        el.textContent = text;
+        el.className = good ? 'pass' : 'fail';
+    }
+
+    /**
+     * @param {!WebGLRenderingContext} gl
+     * @param {number} type
+     * @param {string} src
+     * @return {!WebGLShader}
+     */
+    function compile(gl, type, src) {
+        var s = gl.createShader(type);
+
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+            log('shader error: ' + gl.getShaderInfoLog(s));
+        }
+
+        return s;
+    }
+
+    var VS =
+        'attribute vec2 aPos;' +
+        'attribute vec2 aUv;' +
+        'varying highp vec2 vUv;' +
+        'void main() {' +
+        '  vUv = aUv;' +
+        '  gl_Position = vec4(aPos, 0.0, 1.0);' +
+        '}';
+
+    var FS =
+        'precision highp float;' +
+        'varying highp vec2 vUv;' +
+        'uniform sampler2D uTex;' +
+        'void main() { gl_FragColor = texture2D(uTex, vUv); }';
+
+    function run() {
+        var canvas = document.getElementById('cv'),
+            gl = canvas.getContext('webgl', {
+                alpha: false, antialias: false, preserveDrawingBuffer: true,
+                premultipliedAlpha: true, powerPreference: 'high-performance'
+            }),
+            dbg, info, mp, verts, indices, vbo, ibo, tex, prog,
+            aPos, aUv, err, px, bl, br, tr, tl, seen, quads, distinct, i, ok;
+
+        if (!gl) {
+            verdict('NO WEBGL', false);
+            return;
+        }
+
+        // --- environment ----------------------------------------------------
+        dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        info = {
+            'renderer': dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : '(masked)',
+            'vendor': dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : '(masked)',
+            'gl vendor': gl.getParameter(gl.VENDOR),
+            'gl version': gl.getParameter(gl.VERSION),
+            'glsl': gl.getParameter(gl.SHADING_LANGUAGE_VERSION),
+            'screen': screen.width + 'x' + screen.height +
+                ' @' + (window.devicePixelRatio || 1),
+            'ua': navigator.userAgent
+        };
+
+        // fragment mediump range tells us whether fp16 is real on this GPU
+        mp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.MEDIUM_FLOAT);
+        if (mp) {
+            info['mediump'] = 'rangeMax 2^' + mp.rangeMax +
+                ', precision ' + mp.precision +
+                (mp.precision <= 10 ? ' (true fp16)' : ' (promoted to fp32)');
+        }
+        renderInfo(info);
+
+        // --- geometry: byte-for-byte the jst simple quad ---------------------
+        // 4 verts x (x, y, u, v) = 16 floats = 64 bytes.
+        verts = new Float32Array([
+            -1, -1, 0, 1,
+             1, -1, 1, 1,
+             1,  1, 1, 0,
+            -1,  1, 0, 0
+        ]);
+        indices = new Uint16Array([0, 2, 1, 0, 3, 2]);
+
+        log('vertex buffer: ' + verts.byteLength +
+            ' bytes, stride 16, uv offset 8');
+        log('final uv occupies bytes 56..63');
+
+        vbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+
+        ibo = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+
+        // --- 2x2 texture, one distinct color per texel -----------------------
+        // v=0 is the top row (UNPACK_FLIP_Y_WEBGL is off by default):
+        //   (0,0) red    (1,0) green
+        //   (0,1) blue   (1,1) yellow
+        tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA,
+            gl.UNSIGNED_BYTE, new Uint8Array([
+                255, 0, 0, 255,   0, 255, 0, 255,
+                0, 0, 255, 255, 255, 255, 0, 255
+            ]));
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+        // --- program ---------------------------------------------------------
+        prog = gl.createProgram();
+        gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS));
+        gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS));
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+            log('link error: ' + gl.getProgramInfoLog(prog));
+        }
+        gl.useProgram(prog);
+
+        aPos = gl.getAttribLocation(prog, 'aPos');
+        aUv = gl.getAttribLocation(prog, 'aUv');
+        gl.enableVertexAttribArray(aPos);
+        gl.enableVertexAttribArray(aUv);
+        gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 16, 0);
+        gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 16, 8);
+        gl.uniform1i(gl.getUniformLocation(prog, 'uTex'), 0);
+
+        gl.viewport(0, 0, W, W);
+        gl.clearColor(0, 0, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+
+        err = gl.getError();
+        if (err !== gl.NO_ERROR) {
+            log('gl error: 0x' + err.toString(16));
+        }
+
+        // --- read back the four corners --------------------------------------
+        // readPixels is bottom-up, so y=4 is near the bottom of the image.
+        px = new Uint8Array(4);
+
+        /**
+         * @param {number} x
+         * @param {number} y
+         * @return {string}
+         */
+        function sample(x, y) {
+            gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            return px[0] + ',' + px[1] + ',' + px[2];
+        }
+
+        bl = sample(4, 4);
+        br = sample(W - 5, 4);
+        tr = sample(W - 5, W - 5);
+        tl = sample(4, W - 5);
+
+        log('bottom-left  ' + bl + '   expect 0,0,255 blue');
+        log('bottom-right ' + br + '   expect 255,255,0 yellow');
+        log('top-right    ' + tr + '   expect 0,255,0 green');
+        log('top-left     ' + tl + '   expect 255,0,0 red');
+
+        seen = {};
+        quads = [bl, br, tr, tl];
+        distinct = 0;
+        for (i = 0; i < 4; i++) {
+            if (!seen[quads[i]]) {
+                seen[quads[i]] = 1;
+                distinct++;
+            }
+        }
+        log('distinct corner colors: ' + distinct + ' of 4');
+
+        ok = (bl === '0,0,255' && br === '255,255,0' &&
+              tr === '0,255,0' && tl === '255,0,0');
+
+        info['result'] = ok ? 'PASS' : 'FAIL';
+        info['corners'] = distinct + '/4 distinct';
+        renderInfo(info);
+
+        if (ok) {
+            verdict('PASS', true);
+        } else if (distinct < 4) {
+            verdict('FAIL / UV COLLAPSE', false);
+            log('>> Two or more corners sample the same texel. This is the bug.');
+        } else {
+            verdict('FAIL / WRONG MAPPING', false);
+            log('>> Corners all differ but are misplaced: UVs rotated or flipped.');
+        }
+
+        window.__probeReport = JSON.stringify({info: info, log: lines}, null, 2);
+    }
+
+    document.getElementById('copy').addEventListener('click', function() {
+        var t = window.__probeReport || lines.join('\n');
+
+        if (navigator.clipboard) {
+            navigator.clipboard.writeText(t);
+            this.textContent = 'Copied';
+        } else {
+            window.prompt('Copy this:', t);
+        }
+    });
+
+    try {
+        run();
+    } catch (e) {
+        verdict('ERROR', false);
+        log('exception: ' + (e && e.message ? e.message : String(e)));
+    }
+}());
+</script>
+</body>
+</html>
